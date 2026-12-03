@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>24/7 Crypto Signals Terminal | Intraday & Swing</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1><span class="live-dot"></span> 24/7 Live Crypto Signals</h1>
+        <p id="statusText">Connecting to live market feeds...</p>
+      </div>
+      <div class="controls">
+        <input type="text" id="searchInput" placeholder="Search coin (e.g., BTC, SOL, PEPE)..." />
+        <select id="signalFilter">
+          <option value="ALL">All Signals</option>
+          <option value="BUY">Strong Buy / Buy Only</option>
+          <option value="SELL">Strong Sell / Sell Only</option>
+        </select>
+        <button id="refreshBtn">Refresh Now</button>
+      </div>
+    </header>
+
+    <section class="signal-panel" id="detailPanel">
+      <div class="panel-header">
+        <div class="panel-title" id="selectedCoinTitle">Loading BTC/USDT Technical Setup...</div>
+        <div id="selectedCoinPrice" class="panel-price">--</div>
+      </div>
+      <div class="signal-grid" id="setupGrid">
+        <div class="setup-card">Calculating live RSI, EMA, TP & SL levels...</div>
+      </div>
+    </section>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Coin</th>
+            <th>Live Price</th>
+            <th>24h Change</th>
+            <th>Intraday Signal</th>
+            <th>Swing Signal</th>
+            <th>Est. Entry</th>
+            <th>Est. TP / SL</th>
+          </tr>
+        </thead>
+        <tbody id="marketBody">
+          <tr><td colspan="8" class="loading-cell">Fetching live market data...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p class="disclaimer">
+      Disclaimer: Signals, Entry, Take Profit (TP), and Stop Loss (SL) levels are generated automatically via algorithmic technical indicators (RSI, EMA & Volatility ranges) for educational and informational purposes only. Not financial advice.
+    </p>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
