@@ -1,113 +1,132 @@
+import time
 import streamlit as st
-import ccxt
+import socketio
 import pandas as pd
-import numpy as np
+from datetime import datetime, timezone
 
-st.set_page_config(page_title="CTI Crypto Intelligence", page_icon="📈", layout="wide")
-st.title("📈 CTI — Crypto Trading Intelligence")
-st.caption("Multi-exchange market analysis • Spot and futures market data • Paper-trading starter")
+st.set_page_config(page_title="CTI | CoinSwitch Intelligence", page_icon="📈", layout="wide")
+st.title("📈 CTI — CoinSwitch Trading Intelligence")
+st.caption("CoinSwitch PRO public market-data prototype • No API key required • No orders placed")
 
-EXCHANGES = ["binance", "bybit", "okx", "kucoin", "gateio", "bitget", "kraken"]
-TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"]
+PAIRS = {
+    "BTC / INR": "BTC,INR", "ETH / INR": "ETH,INR", "XRP / INR": "XRP,INR",
+    "SOL / INR": "SOL,INR", "ADA / INR": "ADA,INR", "DOGE / INR": "DOGE,INR",
+    "BTC / USDT": "BTC,USDT", "ETH / USDT": "ETH,USDT", "XRP / USDT": "XRP,USDT",
+    "SOL / USDT": "SOL,USDT",
+}
 
-@st.cache_data(ttl=300)
-def get_symbols(exchange_id, market_type):
-    ex = getattr(ccxt, exchange_id)({"enableRateLimit": True})
-    markets = ex.load_markets()
-    found = []
-    for symbol, m in markets.items():
-        if not m.get("active", True):
-            continue
-        if market_type == "spot" and m.get("spot") and m.get("quote") in ("USDT", "USDC", "INR", "BTC"):
-            found.append(symbol)
-        elif market_type == "futures" and (m.get("swap") or m.get("future")) and m.get("quote") in ("USDT", "USDC", "USD"):
-            found.append(symbol)
-    return found
+def fetch_public_spot(pair: str, wait_seconds: int = 12):
+    sio = socketio.Client(reconnection=False, logger=False, engineio_logger=False)
+    received = {"candle": None, "book": None, "errors": []}
+    namespace = "/coinswitchx"
 
-def analyse(exchange_id, symbol, market_type, timeframe):
-    ex = getattr(ccxt, exchange_id)({"enableRateLimit": True})
-    if market_type == "futures":
-        ex.options["defaultType"] = "swap"
-    candles = ex.fetch_ohlcv(symbol, timeframe=timeframe, limit=220)
-    df = pd.DataFrame(candles, columns=["time","open","high","low","close","volume"])
-    if len(df) < 205:
-        raise ValueError("Not enough candle history for EMA 200.")
-    close = df.close
-    ema20 = close.ewm(span=20, adjust=False).mean()
-    ema50 = close.ewm(span=50, adjust=False).mean()
-    ema200 = close.ewm(span=200, adjust=False).mean()
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rsi = 100 - 100 / (1 + gain / loss.replace(0, np.nan))
-    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    macd_sig = macd.ewm(span=9, adjust=False).mean()
-    tr = pd.concat([df.high-df.low, (df.high-close.shift()).abs(), (df.low-close.shift()).abs()], axis=1).max(axis=1)
-    atr = tr.rolling(14).mean().iloc[-1]
-    price = float(close.iloc[-1])
-    score = int(price > ema20.iloc[-1]) + int(ema20.iloc[-1] > ema50.iloc[-1]) + int(ema50.iloc[-1] > ema200.iloc[-1]) + int(macd.iloc[-1] > macd_sig.iloc[-1]) + int(50 < rsi.iloc[-1] < 70)
-    score -= int(price <= ema20.iloc[-1]) + int(ema20.iloc[-1] <= ema50.iloc[-1]) + int(ema50.iloc[-1] <= ema200.iloc[-1]) + int(macd.iloc[-1] <= macd_sig.iloc[-1]) + int(30 < rsi.iloc[-1] < 50)
-    signal = "BUY" if score >= 3 else ("SELL" if score <= -3 else "WAIT")
-    distance = max(float(atr) * 1.5, price * 0.005)
-    direction = 1 if signal == "BUY" else (-1 if signal == "SELL" else 0)
-    return {
-        "Signal": signal, "Score": score, "Last / Entry": price,
-        "Stop Loss": price-direction*distance if direction else np.nan,
-        "TP1": price+direction*distance if direction else np.nan,
-        "TP2": price+direction*distance*2 if direction else np.nan,
-        "TP3": price+direction*distance*3 if direction else np.nan,
-        "RSI": float(rsi.iloc[-1]), "ATR": float(atr), "Candles": df
-    }
+    @sio.on("FETCH_CANDLESTICK_CS_PRO", namespace=namespace)
+    def on_candle(data):
+        if isinstance(data, dict) and "success" not in data:
+            received["candle"] = data
+
+    @sio.on("FETCH_ORDER_BOOK_CS_PRO", namespace=namespace)
+    def on_book(data):
+        if isinstance(data, dict) and "success" not in data:
+            received["book"] = data
+
+    @sio.event(namespace=namespace)
+    def connect():
+        sio.emit("FETCH_CANDLESTICK_CS_PRO", {"event": "subscribe", "pair": pair}, namespace=namespace)
+        sio.emit("FETCH_ORDER_BOOK_CS_PRO", {"event": "subscribe", "pair": pair}, namespace=namespace)
+
+    @sio.event(namespace=namespace)
+    def connect_error(data):
+        received["errors"].append(str(data))
+
+    try:
+        sio.connect(
+            "https://ws.coinswitch.co",
+            namespaces=[namespace],
+            transports=["websocket"],
+            socketio_path="/pro/realtime-rates-socket/spot",
+            wait=True,
+            wait_timeout=15,
+        )
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            if received["candle"] and received["book"]:
+                break
+            time.sleep(0.25)
+    finally:
+        if sio.connected:
+            sio.disconnect()
+    return received
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 with st.sidebar:
     st.header("Market settings")
-    exchange = st.selectbox("Exchange", EXCHANGES)
-    market_type = st.radio("Market", ["spot", "futures"])
-    timeframe = st.selectbox("Timeframe", TIMEFRAMES, index=2)
-    st.caption("Public market data only. No API credentials required.")
-    st.warning("Paper trading only. Live order execution is not enabled in this starter.")
+    pair_label = st.selectbox("CoinSwitch spot pair", list(PAIRS.keys()))
+    pair = PAIRS[pair_label]
+    st.success("Primary exchange: CoinSwitch PRO")
+    st.caption("Public Spot WebSocket only. No API key or API Trading activation required.")
+    st.warning("Analysis prototype only. No live orders or automatic execution.")
 
-tab1, tab2 = st.tabs(["Market scanner", "Single-pair analysis"])
-with tab1:
-    st.subheader("Scan listed markets")
-    scan_limit = st.selectbox("Scan size", ["First 20 pairs", "First 50 pairs", "All eligible pairs"])
-    if st.button("Load markets and scan", type="primary"):
+st.subheader("CoinSwitch public market feed")
+st.write(f"Selected pair: **{pair_label}**")
+if st.button("Fetch latest CoinSwitch data", type="primary", use_container_width=True):
+    with st.spinner("Connecting to CoinSwitch public market feed…"):
         try:
-            symbols = get_symbols(exchange, market_type)
-            if scan_limit == "First 20 pairs": symbols = symbols[:20]
-            elif scan_limit == "First 50 pairs": symbols = symbols[:50]
-            results = []
-            progress = st.progress(0)
-            status = st.empty()
-            for i, sym in enumerate(symbols):
-                try:
-                    r = analyse(exchange, sym, market_type, timeframe)
-                    results.append({"Pair": sym, **{k:v for k,v in r.items() if k != "Candles"}})
-                except Exception:
-                    pass
-                progress.progress((i+1)/max(1,len(symbols)))
-                status.caption(f"Checked {i+1} of {len(symbols)} pairs")
-            if results:
-                st.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
-            else:
-                st.info("No results. Try another exchange or timeframe.")
-        except Exception as e:
-            st.error(f"Could not load this market: {e}")
-with tab2:
-    pair = st.text_input("Trading pair", "BTC/USDT")
-    if st.button("Analyse pair"):
-        try:
-            r = analyse(exchange, pair, market_type, timeframe)
-            c1,c2,c3 = st.columns(3)
-            c1.metric("Signal", r["Signal"])
-            c2.metric("Last / entry", f'{r["Last / Entry"]:.8g}')
-            c3.metric("RSI", f'{r["RSI"]:.1f}')
-            st.write({k:v for k,v in r.items() if k != "Candles"})
-            chart = r["Candles"].copy()
-            chart["time"] = pd.to_datetime(chart["time"], unit="ms")
-            st.line_chart(chart.set_index("time")["close"])
-        except Exception as e:
-            st.error(f"Analysis failed: {e}")
+            st.session_state["cs_result"] = fetch_public_spot(pair)
+            st.session_state["cs_pair"] = pair_label
+            st.session_state["cs_time"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        except Exception as exc:
+            st.error(f"CoinSwitch connection failed: {exc}")
+            st.caption("The public feed or selected pair may be temporarily unavailable.")
+
+result = st.session_state.get("cs_result")
+if result and st.session_state.get("cs_pair") == pair_label:
+    st.caption(f"Last checked: {st.session_state.get('cs_time')}")
+    candle, book = result.get("candle"), result.get("book")
+    if candle:
+        o, h, l, c, vol = [num(candle.get(k)) for k in ("o", "h", "l", "c", "volume")]
+        a,b,c1,d = st.columns(4)
+        a.metric("Latest 1m close", f"{c:,.8g}" if c is not None else "—")
+        b.metric("Open", f"{o:,.8g}" if o is not None else "—")
+        c1.metric("High / Low", f"{h:,.8g} / {l:,.8g}" if h is not None and l is not None else "—")
+        d.metric("Volume", f"{vol:,.8g}" if vol is not None else "—")
+        st.success(f"Received candle for {candle.get('symbol', pair)}")
+        st.json(candle)
+    else:
+        st.warning("No candle update arrived in the 12-second window. The pair may be inactive or have no recent trades.")
+
+    if book:
+        bids, asks = book.get("bids") or [], book.get("asks") or []
+        bid = num(bids[0][0]) if bids and bids[0] else None
+        ask = num(asks[0][0]) if asks and asks[0] else None
+        mid = (bid + ask)/2 if bid is not None and ask is not None else None
+        x,y,z = st.columns(3)
+        x.metric("Best bid", f"{bid:,.8g}" if bid is not None else "—")
+        y.metric("Best ask", f"{ask:,.8g}" if ask is not None else "—")
+        z.metric("Bid/ask midpoint", f"{mid:,.8g}" if mid is not None else "—")
+        st.caption(f"Order-book symbol: {book.get('s', pair)}")
+        st.write("Top bids")
+        st.dataframe(pd.DataFrame(bids[:5], columns=["Price", "Quantity"]), use_container_width=True, hide_index=True)
+        st.write("Top asks")
+        st.dataframe(pd.DataFrame(asks[:5], columns=["Price", "Quantity"]), use_container_width=True, hide_index=True)
+        st.success("Received order-book snapshot.")
+    else:
+        st.info("No order-book snapshot arrived in the connection window.")
+    if not candle and not book and result.get("errors"):
+        st.error("Connection feedback: " + "; ".join(result["errors"]))
 
 st.divider()
-st.caption("Educational technical-indicator output only. Signals are not predictions or guarantees. Fees, liquidity, slippage and volatility affect results. This app does not place trades.")
+st.subheader("Scope of this update")
+st.markdown("""
+**Included:** CoinSwitch public Spot WebSocket connection, selected INR/USDT pair, latest 1-minute candle and order-book snapshot. No API key or API Trading activation is required.
+
+**Not included yet:** Historical candle backfill, 5m/15m/1h/4h/1d technical signals, futures integration, all-market scanning, alerts, persistent 24/7 workers, or order execution. Those need separate verified data endpoints and testing.
+
+This prototype does not place trades. Market data may be unavailable for inactive pairs or during exchange service interruptions.
+""")
+st.caption("Educational market-data prototype only. Not investment advice.")
