@@ -25,7 +25,7 @@ def fnum(value):
 def connect_coinswitch(pair: str, listen_seconds: int):
     """CoinSwitch PRO public Spot Socket.IO feed."""
     client = socketio.Client(reconnection=False, logger=False, engineio_logger=False)
-    result = {"connected": False, "book": None, "candles": [], "acks": [], "errors": []}
+    result = {"connected": False, "book": None, "candles": [], "trades": [], "acks": [], "errors": []}
     namespace = "/coinswitchx"
 
     @client.on("FETCH_CANDLESTICK_CS_PRO", namespace=namespace)
@@ -44,11 +44,20 @@ def connect_coinswitch(pair: str, listen_seconds: int):
             elif "bids" in payload or "asks" in payload:
                 result["book"] = payload
 
+    @client.on("FETCH_TRADES_CS_PRO", namespace=namespace)
+    def trade_event(payload):
+        if isinstance(payload, dict):
+            if "success" in payload:
+                result["acks"].append({"stream": "trades", "data": payload})
+            elif payload.get("p") is not None and payload.get("q") is not None:
+                result["trades"].append(payload)
+
     @client.event(namespace=namespace)
     def connect():
         result["connected"] = True
         client.emit("FETCH_CANDLESTICK_CS_PRO", {"event": "subscribe", "pair": pair}, namespace=namespace)
         client.emit("FETCH_ORDER_BOOK_CS_PRO", {"event": "subscribe", "pair": pair}, namespace=namespace)
+        client.emit("FETCH_TRADES_CS_PRO", {"event": "subscribe", "pair": pair}, namespace=namespace)
 
     @client.event(namespace=namespace)
     def connect_error(data):
@@ -65,13 +74,41 @@ def connect_coinswitch(pair: str, listen_seconds: int):
         )
         deadline = time.time() + listen_seconds
         while time.time() < deadline:
-            if result["book"] is not None and result["candles"]:
+            if result["book"] is not None and (result["candles"] or result["trades"]):
                 break
             time.sleep(0.2)
     finally:
         if client.connected:
             client.disconnect()
     return result
+
+def trades_to_candles(trades):
+    """Build provisional 1-minute OHLCV bars from public trade prints."""
+    buckets = {}
+    for trade in trades:
+        try:
+            stamp = int(trade["E"])
+            price = float(trade["p"])
+            quantity = float(trade["q"])
+            if price <= 0 or quantity < 0:
+                continue
+            minute_start = (stamp // 60000) * 60000
+            bar = buckets.get(minute_start)
+            if bar is None:
+                buckets[minute_start] = {
+                    "end_time": str(minute_start + 60000),
+                    "o": price, "h": price, "l": price, "c": price,
+                    "volume": quantity, "source": "trade-aggregated"
+                }
+            else:
+                bar["h"] = max(bar["h"], price)
+                bar["l"] = min(bar["l"], price)
+                bar["c"] = price
+                bar["volume"] += quantity
+        except (KeyError, TypeError, ValueError):
+            continue
+    return list(buckets.values())
+
 
 def candles_to_frame(raw):
     rows = []
@@ -282,218 +319,152 @@ def make_price_chart(df, fib=None, trends=None):
                       margin={"l":10,"r":10,"t":35,"b":10})
     return fig
 
-st.title("📈 CTI — Crypto Trading Intelligence")
-st.caption("CoinSwitch PRO public Spot data • Intraday + Swing framework • Moderate risk • Paper analysis only")
+# ---------------------------------------------------------------------
+# CTI mobile-first interface: exchange-style market overview, simplified
+# labels, visual liquidity and optional advanced details.
+# ---------------------------------------------------------------------
+st.markdown("""
+<style>
+  .block-container {max-width: 1180px; padding-top: 1.15rem; padding-bottom: 3rem;}
+  [data-testid="stMetric"] {background: #17191f; border: 1px solid #2b2e36;
+      padding: 13px 15px; border-radius: 14px;}
+  [data-testid="stMetricLabel"] {color: #aeb4c0; font-size: .83rem;}
+  [data-testid="stMetricValue"] {font-size: clamp(1.15rem, 4vw, 1.8rem);}
+  div.stButton > button[kind="primary"] {border-radius: 12px; min-height: 3rem;
+      font-weight: 650; background: #d94b5b; border-color: #d94b5b;}
+  div[data-testid="stTabs"] button {font-weight: 600;}
+  .cti-muted {color: #9da3af; font-size: .88rem;}
+  .cti-card {background:#17191f;border:1px solid #2b2e36;border-radius:14px;
+      padding:15px 17px;margin:.25rem 0 .8rem 0;}
+  .cti-positive {color:#25c58a;font-weight:700;}
+  .cti-negative {color:#f06b78;font-weight:700;}
+  .cti-brand {font-size:1.7rem;font-weight:800;letter-spacing:-.04em;margin-bottom:0;}
+  @media (max-width: 640px) {
+    .block-container {padding-left: .8rem; padding-right: .8rem;}
+    [data-testid="stMetric"] {padding: 10px 11px;}
+    [data-testid="stMetricValue"] {font-size: 1.15rem;}
+  }
+</style>
+""", unsafe_allow_html=True)
+
+st.markdown('<div class="cti-brand">📈 CTI <span style="color:#d94b5b">CoinSwitch Intelligence</span></div>', unsafe_allow_html=True)
+st.caption("Simple market view · Technical analysis · Moderate risk · Paper analysis only")
 
 with st.sidebar:
-    st.header("CTI settings")
-    pair_label = st.selectbox("CoinSwitch market", list(PAIRS.keys()))
-    listen = st.select_slider("Listen window", options=[20, 45, 75, 120], value=75,
+    st.header("⚙️ Market settings")
+    pair_label = st.selectbox("Trading pair", list(PAIRS.keys()))
+    listen = st.select_slider("Data listening time", options=[20, 45, 75, 120], value=75,
                               format_func=lambda x: f"{x} seconds")
-    fib_lookback = st.select_slider("Fibonacci lookback", options=[50, 100, 150, 180], value=100)
-    st.markdown("**Strategy:** Intraday + Swing")
-    st.markdown("**Risk profile:** Moderate")
-    st.success("Public data — no API key required")
-    st.warning("Paper analysis only. No live orders.")
+    fib_lookback = st.select_slider("Fibonacci range", options=[50, 100, 150, 180], value=100)
+    st.markdown("---")
+    st.markdown("**Approach:** Intraday + Swing")
+    st.markdown("**Risk:** Moderate")
+    st.success("Public market data only")
+    st.warning("No live orders or API secrets")
 
 pair = PAIRS[pair_label]
-tab_market, tab_analysis, tab_liquidity, tab_guide = st.tabs(
-    ["Live market", "Technical analysis", "Liquidity", "Roadmap"]
+currency = "₹" if pair.endswith(",INR") else "$"
+base_asset = pair.split(",")[0]
+
+def money(value, cur=currency):
+    if value is None:
+        return "—"
+    try:
+        return f"{cur}{float(value):,.2f}"
+    except (TypeError, ValueError):
+        return "—"
+
+def short_num(value):
+    try:
+        value=float(value)
+        if abs(value)>=1_000_000_000: return f"{value/1_000_000_000:.2f}B"
+        if abs(value)>=1_000_000: return f"{value/1_000_000:.2f}M"
+        if abs(value)>=1_000: return f"{value/1_000:.2f}K"
+        return f"{value:.4g}"
+    except (TypeError, ValueError):
+        return "—"
+
+tab_home, tab_chart, tab_liquidity, tab_learn = st.tabs(
+    ["🏠 Overview", "📊 Chart & signals", "🌊 Liquidity", "ℹ️ Guide"]
 )
 
-with tab_market:
-    st.subheader("CoinSwitch Spot market feed")
-    st.write(f"Selected market: **{pair_label}**")
-    st.info("Press Fetch and keep this page open. Candles are trade-triggered and may not arrive during quiet periods.")
-    if st.button("Fetch CoinSwitch market data", type="primary", use_container_width=True):
-        with st.spinner(f"Listening for up to {listen} seconds…"):
-            try:
-                result = connect_coinswitch(pair, listen)
-                st.session_state["cti_live"] = result
-                st.session_state["cti_pair"] = pair_label
-                st.session_state["cti_checked"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-                if st.session_state.get("cti_store_pair") != pair_label:
-                    st.session_state["cti_store"] = []
-                    st.session_state["cti_store_pair"] = pair_label
-                store = st.session_state.get("cti_store", [])
-                seen = {str(x.get("end_time")) for x in store}
-                for candle in result["candles"]:
-                    if str(candle.get("end_time")) not in seen:
-                        store.append(candle)
-                        seen.add(str(candle.get("end_time")))
-                st.session_state["cti_store"] = store[-5000:]
-            except Exception as exc:
-                st.error(f"Connection error: {type(exc).__name__}: {exc}")
-
-    live = st.session_state.get("cti_live")
-    if live and st.session_state.get("cti_pair") == pair_label:
-        st.caption(f"Last checked: {st.session_state.get('cti_checked')}")
-        if live["connected"]:
-            st.success("CoinSwitch namespace connected.")
-        else:
-            st.error("Namespace connection failed.")
-        book = live["book"]
-        metrics = liquidity_metrics(book)
-        if metrics:
-            a,b,c = st.columns(3)
-            a.metric("Best bid", f"{metrics['best_bid']:,.8g}")
-            b.metric("Best ask", f"{metrics['best_ask']:,.8g}")
-            c.metric("Midpoint", f"{metrics['midpoint']:,.8g}")
-            st.success("Order-book snapshot received.")
-            st.caption("See Liquidity tab for spread, depth and imbalance.")
-        else:
-            st.warning("No usable order-book snapshot received.")
-        candles = st.session_state.get("cti_store", [])
-        st.metric("Stored 1-minute candles in this app session", len(candles))
-        if live["candles"]:
-            st.success(f"Received {len(live['candles'])} new candle update(s).")
-        else:
-            st.warning("No new candle arrived in this listening window. Candlestick events are trade-triggered.")
-        if live["acks"]:
-            with st.expander("Subscription acknowledgements"):
-                st.json(live["acks"])
-        if live["errors"]:
-            st.error("Connection feedback: " + " | ".join(live["errors"]))
-
-raw = st.session_state.get("cti_store", [])
+live = st.session_state.get("cti_live")
+if st.session_state.get("cti_pair") != pair_label:
+    live = None
+raw = st.session_state.get("cti_store", []) if st.session_state.get("cti_store_pair") == pair_label else []
 frame = candles_to_frame(raw)
 df = add_indicators(frame) if not frame.empty else pd.DataFrame()
 fib = fib_levels(frame, fib_lookback) if not frame.empty else None
 trend = trendline_info(frame) if not frame.empty else None
-live_state = st.session_state.get("cti_live")
-current_book = live_state.get("book") if live_state and st.session_state.get("cti_pair") == pair_label else None
+current_book = live.get("book") if live else None
 liq = liquidity_metrics(current_book)
 
-with tab_analysis:
-    st.subheader("Technical analysis")
-    st.caption(f"{pair_label} • Moderate-risk framework • Paper signals only")
-    if df.empty:
-        st.info("No candle history collected in this session yet. Use Live market → Fetch. Historical backfill is not included in this public-data MVP.")
-    else:
-        last = df.iloc[-1]
-        a,b,c,d = st.columns(4)
-        a.metric("Latest close", f"{last['close']:,.8g}")
-        b.metric("RSI 14", f"{last['RSI 14']:.2f}" if pd.notna(last["RSI 14"]) else "Waiting")
-        c.metric("Relative volume", f"{last['Relative Volume']:.2f}x" if pd.notna(last["Relative Volume"]) else "Waiting")
-        d.metric("ATR 14", f"{last['ATR 14']:,.6g}" if pd.notna(last["ATR 14"]) else "Waiting")
+with tab_home:
+    st.markdown(f"### {pair_label}")
+    st.caption(f"{base_asset} Spot market · Quote currency: {'INR' if currency == '₹' else 'USDT'}")
 
-        st.subheader("Price, Fibonacci and trendlines")
-        if fib:
-            st.caption(f"Recent swing direction: {fib['direction']} • Range high {fib['high']:,.8g} • Range low {fib['low']:,.8g}")
-            st.dataframe(pd.DataFrame([{"Level": k, "Price": v} for k,v in fib["levels"].items()]),
-                         use_container_width=True, hide_index=True)
-        if trend:
-            s1,s2 = st.columns(2)
-            s1.metric("Confirmed swing-high pivots", len(trend["highs"]))
-            s2.metric("Confirmed swing-low pivots", len(trend["lows"]))
-            if trend["resistance"]:
-                st.write(f"Resistance trendline slope: {trend['resistance']['slope_per_bar']:,.6g} price units per candle")
-            if trend["support"]:
-                st.write(f"Support trendline slope: {trend['support']['slope_per_bar']:,.6g} price units per candle")
-        st.plotly_chart(make_price_chart(df, fib, trend), use_container_width=True)
-
-        st.subheader("Volume intelligence")
-        vol_a, vol_b, vol_c = st.columns(3)
-        vol_a.metric("Latest volume", f"{last['volume']:,.6g}")
-        vol_b.metric("20-candle average", f"{last['Volume SMA 20']:,.6g}" if pd.notna(last["Volume SMA 20"]) else "Waiting")
-        vol_c.metric("OBV", f"{last['OBV']:,.6g}")
-        st.line_chart(df[["volume", "Volume SMA 20"]].tail(100), height=220)
-        if pd.notna(last["Relative Volume"]):
-            if last["Relative Volume"] >= 2:
-                st.warning("Relative volume is at least 2x its recent average: possible volume expansion.")
-            elif last["Relative Volume"] >= 1.2:
-                st.info("Volume is above its recent average.")
-            else:
-                st.caption("No unusually high volume detected in the latest candle.")
-
-        st.subheader("Paper setup")
-        setup = make_setup(df)
-        st.write(f"**Signal: {setup['signal']}**")
-        st.write(setup["reason"])
-        if "entry" in setup:
-            a,b,c,d = st.columns(4)
-            a.metric("Entry reference", f"{setup['entry']:,.8g}")
-            b.metric("Stop loss", f"{setup['stop']:,.8g}")
-            c.metric("TP1", f"{setup['targets'][0]:,.8g}")
-            d.metric("TP2", f"{setup['targets'][1]:,.8g}")
-            st.metric("TP3", f"{setup['targets'][2]:,.8g}")
-        st.subheader("Intraday timeframe views")
-        for minutes, label in [(5,"5-minute"), (15,"15-minute"), (60,"1-hour")]:
-            aggregated = resample_frame(frame, minutes)
-            st.write(f"**{label}:** {len(aggregated)} bars available")
-            if len(aggregated) >= 30:
-                st.dataframe(add_indicators(aggregated).tail(5)[["open","high","low","close","EMA 9","EMA 21","RSI 14","Relative Volume"]],
-                             use_container_width=True)
-            else:
-                st.caption("More candle history is needed before this timeframe's indicators are meaningful.")
-        st.info("Swing 4h/1d analysis remains pending until reliable historical candles are connected.")
-
-with tab_liquidity:
-    st.subheader("Liquidity intelligence")
-    if not liq:
-        st.info("Fetch a fresh CoinSwitch order-book snapshot from the Live market tab to populate liquidity metrics.")
-    else:
-        a,b,c,d = st.columns(4)
-        a.metric("Bid/ask spread", f"{liq['spread']:,.8g}")
-        b.metric("Spread %", f"{liq['spread_pct']:.4f}%" if liq["spread_pct"] is not None else "—")
-        c.metric("Bid depth (top 20)", f"{liq['bid_depth']:,.6g}")
-        d.metric("Ask depth (top 20)", f"{liq['ask_depth']:,.6g}")
-        st.metric("Order-book imbalance", f"{liq['imbalance_pct']:+.2f}%",
-                  help="Positive means more quoted bid notional than ask notional in the sampled top 20 levels.")
-        if liq["imbalance_pct"] > 10:
-            st.success("Top-of-book depth is bid-heavy in this snapshot.")
-        elif liq["imbalance_pct"] < -10:
-            st.warning("Top-of-book depth is ask-heavy in this snapshot.")
+    fetch_col, status_col = st.columns([1.2, 1])
+    with fetch_col:
+        fetch = st.button("↻  Refresh market data", type="primary", use_container_width=True)
+    with status_col:
+        if live and live.get("connected"):
+            st.success("Connected to CoinSwitch")
         else:
-            st.info("Top-of-book depth is relatively balanced in this snapshot.")
-        if liq["spread_pct"] is not None and liq["spread_pct"] > 0.20:
-            st.warning("Spread is relatively wide in this snapshot; execution costs may be elevated.")
+            st.info("Tap refresh to connect")
+
+    if fetch:
+        with st.spinner(f"Connecting to CoinSwitch for up to {listen} seconds…"):
+            try:
+                result = connect_coinswitch(pair, listen)
+                st.session_state["cti_live"] = result
+                st.session_state["cti_pair"] = pair_label
+                st.session_state["cti_checked"] = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M:%S UTC")
+                if st.session_state.get("cti_store_pair") != pair_label:
+                    st.session_state["cti_store"] = []
+                    st.session_state["cti_store_pair"] = pair_label
+                store = st.session_state.get("cti_store", [])
+                incoming = list(result.get("candles", []))
+                actual_end_times = {str(x.get("end_time")) for x in incoming}
+                derived = trades_to_candles(result.get("trades", []))
+                incoming.extend(bar for bar in derived if str(bar.get("end_time")) not in actual_end_times)
+                by_end_time = {str(x.get("end_time")): x for x in store}
+                for candle in incoming:
+                    key = str(candle.get("end_time"))
+                    if key and (key not in by_end_time or candle.get("source") is None
+                                or by_end_time[key].get("source") == "trade-aggregated"):
+                        by_end_time[key] = candle
+                st.session_state["cti_store"] = sorted(
+                    by_end_time.values(), key=lambda x: int(x.get("end_time", 0))
+                )[-5000:]
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not refresh market data: {type(exc).__name__}: {exc}")
+
+    live = st.session_state.get("cti_live")
+    if st.session_state.get("cti_pair") != pair_label:
+        live = None
+    current_book = live.get("book") if live else None
+    liq = liquidity_metrics(current_book)
+    if live:
+        st.caption(f"Last refreshed: {st.session_state.get('cti_checked', '—')}")
+        if live.get("connected"):
+            st.success("Market data connection established.")
         else:
-            st.caption("Spread is a snapshot only; compare it with normal conditions for this pair.")
-        depth_df = pd.DataFrame({
-            "Side": ["Bids", "Asks"],
-            "Notional depth (top 20)": [liq["bid_depth"], liq["ask_depth"]]
-        }).set_index("Side")
-        st.bar_chart(depth_df)
-        left,right = st.columns(2)
-        with left:
-            st.write("Top bid levels")
-            st.dataframe(pd.DataFrame(liq["bid_rows"], columns=["Price","Quantity"]), use_container_width=True, hide_index=True)
-        with right:
-            st.write("Top ask levels")
-            st.dataframe(pd.DataFrame(liq["ask_rows"], columns=["Price","Quantity"]), use_container_width=True, hide_index=True)
-        st.caption("Order-book depth and imbalance can be spoofed, cancelled or changed quickly. They are not guaranteed executable liquidity.")
+            st.error("Could not connect to the CoinSwitch market feed.")
+        if liq:
+            st.markdown("#### Current order-book prices")
+            c1,c2,c3 = st.columns(3)
+            c1.metric("Best buyer price", money(liq["best_bid"]))
+            c2.metric("Best seller price", money(liq["best_ask"]))
+            c3.metric("Mid-market price", money(liq["midpoint"]))
+            st.caption("Best buyer = highest visible bid. Best seller = lowest visible ask. Mid-market = average of the two.")
+        else:
+            st.info("Order-book prices will appear after a valid snapshot arrives.")
 
-with tab_guide:
-    st.subheader("CTI capabilities and limitations")
-    st.markdown("""
-**Included in this consolidated build**
-- CoinSwitch PRO public Spot order-book and trade-triggered candle subscriptions.
-- Selected INR and USDT pairs.
-- EMA 9/21/50/200, RSI 14, MACD, ATR 14 and session VWAP.
-- Fibonacci retracement from the recent observed candle range.
-- Automatic pivot-based support/resistance trendlines.
-- Volume SMA, relative volume and OBV.
-- Order-book spread, top-20 bid/ask notional depth and imbalance.
-- Experimental paper BUY / paper SELL / WAIT with ATR-based illustrative SL and targets.
-- 5m, 15m and 1h bars resampled from collected 1m candles.
-
-**Still pending**
-- Authenticated historical candle backfill for dependable 4h/1d swing analysis.
-- Full exchange-wide scanner and futures markets.
-- Persistent server-side 24/7 monitoring.
-- Telegram, email and website alerts.
-- Backtesting with fees, slippage and out-of-sample validation.
-- Any live order execution (intentionally disabled).
-
-**Important interpretation notes**
-- Fibonacci levels use the highest high and lowest low in the selected recent observed window; they are reference levels, not guaranteed support/resistance.
-- Trendlines use confirmed local pivot highs/lows; pivots need bars on both sides, so the newest few candles cannot yet confirm a pivot.
-- Liquidity metrics are based on the current top 20 order-book levels only, not the full market.
-- Relative volume compares the latest observed candle with a rolling 20-candle average.
-- The app stores received candles in the active Streamlit session. It is not a durable historical database or an always-on collector.
-""")
-    st.caption("Educational paper-analysis tool. Signals and levels are not predictions or guarantees. No API secrets are stored and no live trades are placed.")
-
-st.divider()
-st.caption("CTI • Consolidated V2 • CoinSwitch public Spot • Intraday + Swing framework • Moderate risk • Paper only")
+        candle_count = len(st.session_state.get("cti_store", []))
+        trade_count = len(live.get("trades", []))
+        m1,m2 = st.columns(2)
+        m1.metric("1-minute candles collected", candle_count)
+        m2.metric("Trades received this refresh", trade_count)
+        if live.get("candles"):
+           
