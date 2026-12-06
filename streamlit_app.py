@@ -467,4 +467,3 @@ with tab_home:
         m1.metric("1-minute candles collected", candle_count)
         m2.metric("Trades received this refresh", trade_count)
         if live.get("candles"):
-           
