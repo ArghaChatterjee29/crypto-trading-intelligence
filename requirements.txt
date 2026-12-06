@@ -1,4 +1,0 @@
-streamlit>=1.38,<2
-pandas>=2.2,<3
-plotly==6.5.0
-python-socketio[client]>=5.11,<6
